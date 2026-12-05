@@ -1,5 +1,71 @@
 import UIKit
 import WebKit
+import Security
+
+// MARK: - Lightweight Native iOS Keychain Helper (Securely Saves TK + MK on iPhone)
+private enum PandaKeychain {
+    private static let service = "site.pandadev.panda.credentials"
+    private static let lastUserKey = "panda_last_saved_username"
+
+    static func save(username: String, password: String) {
+        let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !user.isEmpty, let pwData = password.data(using: .utf8) else { return }
+
+        delete(username: user)
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: user,
+            kSecValueData as String: pwData,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        ]
+        SecItemAdd(query as CFDictionary, nil)
+        UserDefaults.standard.set(user, forKey: lastUserKey)
+    }
+
+    static func loadLast() -> (String, String)? {
+        guard let user = UserDefaults.standard.string(forKey: lastUserKey), !user.isEmpty else {
+            return nil
+        }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: user,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let data = result as? Data,
+              let pw = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return (user, pw)
+    }
+
+    static func delete(username: String) {
+        if username == "*" {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service
+            ]
+            SecItemDelete(query as CFDictionary)
+            UserDefaults.standard.removeObject(forKey: lastUserKey)
+            return
+        }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: username
+        ]
+        SecItemDelete(query as CFDictionary)
+        if UserDefaults.standard.string(forKey: lastUserKey) == username {
+            UserDefaults.standard.removeObject(forKey: lastUserKey)
+        }
+    }
+}
 
 final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
 
@@ -47,12 +113,11 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         NotificationCenter.default.removeObserver(self)
     }
 
-    // MARK: - Setup Native Fullscreen WKWebView (Persistent Login + Pull-to-Refresh + Live Theme Bridge)
+    // MARK: - Setup Native Fullscreen WKWebView (Keychain + Persistent Login + Pull-to-Refresh + 14-Theme Bridge)
     private func setupWebView() {
         let contentController = WKUserContentController()
         contentController.add(self, name: "pandaApp")
 
-        // Mark app environment cleanly so web pages know they are inside Panda iOS App
         let appScript = WKUserScript(
             source: "window.IS_PANDA_IOS_APP = true;",
             injectionTime: .atDocumentStart,
@@ -61,7 +126,6 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         contentController.addUserScript(appScript)
 
         let config = WKWebViewConfiguration()
-        // Persistent default WebsiteDataStore -> keeps login session cookies & localStorage across restarts!
         config.websiteDataStore = WKWebsiteDataStore.default()
         config.userContentController = contentController
         config.allowsInlineMediaPlayback = true
@@ -77,9 +141,8 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         webView.scrollView.backgroundColor = .clear
         webView.scrollView.bounces = true
         webView.scrollView.contentInsetAdjustmentBehavior = .automatic
-        webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 PandaApp/1.0"
+        webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 PandaApp/1.1"
 
-        // Native Pull-to-Refresh
         refreshControl.tintColor = UIColor(red: 0.11, green: 0.31, blue: 0.85, alpha: 1.0)
         refreshControl.attributedTitle = NSAttributedString(
             string: "Đang tải lại Panda...",
@@ -198,11 +261,18 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     @objc private func handleAppWillEnterForeground() {
         checkForAppUpdate()
-        // Immediately trigger live UI sync inside the loaded webview when waking app
         webView.evaluateJavaScript("if (typeof window.triggerLiveUiPollNow === 'function') window.triggerLiveUiPollNow();", completionHandler: nil)
     }
 
-    // MARK: - Native Auto-Update Checker (Reads /ajax/live_ui.php?action=app_manifest)
+    private func injectSavedKeychainCredentialsIfAny() {
+        guard let (user, pass) = PandaKeychain.loadLast(),
+              let uData = try? JSONSerialization.data(withJSONObject: [user, pass], options: []),
+              let jsonArr = String(data: uData, encoding: .utf8) else { return }
+        let js = "if (typeof window.onPandaIosKeychainCreds === 'function') { var _c = \(jsonArr); window.onPandaIosKeychainCreds(_c[0], _c[1]); }"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    // MARK: - Native Auto-Update Checker
     private func checkForAppUpdate() {
         guard let url = URL(string: manifestEndpoint) else { return }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
@@ -215,7 +285,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                   let ok = json["ok"] as? Bool, ok == true else { return }
 
             let remoteBuild = json["build"] as? Int ?? 1
-            let remoteVersion = json["version"] as? String ?? "1.0.0"
+            let remoteVersion = json["version"] as? String ?? "1.1.0"
             let downloadUrlStr = (json["download_url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let changelog = (json["changelog"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let forceUpdate = json["force_update"] as? Bool ?? false
@@ -247,37 +317,72 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }.resume()
     }
 
-    // MARK: - Real-Time Live Theme Sync Bridge from Website JS
+    // MARK: - JS Bridge: Live 14-Theme Sync + Native iOS Keychain Credentials
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "pandaApp",
               let body = message.body as? [String: Any],
-              let type = body["type"] as? String,
-              type == "live_ui_updated" else { return }
+              let type = body["type"] as? String else { return }
 
-        let theme = body["theme"] as? String ?? "light_glass"
-        let isDark = body["isDark"] as? Bool ?? false
+        if type == "save_credentials" {
+            let u = body["username"] as? String ?? ""
+            let p = body["password"] as? String ?? ""
+            PandaKeychain.save(username: u, password: p)
+            return
+        }
 
-        DispatchQueue.main.async {
-            self.isDarkThemeActive = isDark
-            UIView.animate(withDuration: 0.35) {
-                switch theme {
-                case "dark_obsidian":
-                    self.view.backgroundColor = UIColor(red: 0.043, green: 0.067, blue: 0.125, alpha: 1.0)
-                case "cyber_neon":
-                    self.view.backgroundColor = UIColor(red: 0.035, green: 0.027, blue: 0.102, alpha: 1.0)
-                case "royal_gold":
-                    self.view.backgroundColor = UIColor(red: 0.071, green: 0.059, blue: 0.043, alpha: 1.0)
-                case "emerald_panda":
-                    self.view.backgroundColor = UIColor(red: 0.925, green: 0.992, blue: 0.961, alpha: 1.0)
-                case "sakura_pink":
-                    self.view.backgroundColor = UIColor(red: 1.0, green: 0.945, blue: 0.949, alpha: 1.0)
-                default:
-                    self.view.backgroundColor = UIColor(red: 0.94, green: 0.96, blue: 1.0, alpha: 1.0)
+        if type == "request_saved_credentials" {
+            DispatchQueue.main.async { self.injectSavedKeychainCredentialsIfAny() }
+            return
+        }
+
+        if type == "clear_credentials" {
+            let u = body["username"] as? String ?? "*"
+            PandaKeychain.delete(username: u)
+            return
+        }
+
+        if type == "live_ui_updated" {
+            let theme = body["theme"] as? String ?? "light_glass"
+            let isDark = body["isDark"] as? Bool ?? false
+
+            DispatchQueue.main.async {
+                self.isDarkThemeActive = isDark
+                UIView.animate(withDuration: 0.35) {
+                    switch theme {
+                    case "dark_obsidian":
+                        self.view.backgroundColor = UIColor(red: 0.043, green: 0.067, blue: 0.125, alpha: 1.0)
+                    case "cyber_neon":
+                        self.view.backgroundColor = UIColor(red: 0.035, green: 0.027, blue: 0.102, alpha: 1.0)
+                    case "royal_gold":
+                        self.view.backgroundColor = UIColor(red: 0.071, green: 0.059, blue: 0.043, alpha: 1.0)
+                    case "midnight_aurora":
+                        self.view.backgroundColor = UIColor(red: 0.016, green: 0.075, blue: 0.110, alpha: 1.0)
+                    case "crimson_gamer":
+                        self.view.backgroundColor = UIColor(red: 0.051, green: 0.035, blue: 0.043, alpha: 1.0)
+                    case "emerald_panda":
+                        self.view.backgroundColor = UIColor(red: 0.925, green: 0.992, blue: 0.961, alpha: 1.0)
+                    case "sakura_pink":
+                        self.view.backgroundColor = UIColor(red: 1.0, green: 0.945, blue: 0.949, alpha: 1.0)
+                    case "ocean_wave":
+                        self.view.backgroundColor = UIColor(red: 0.878, green: 0.949, blue: 0.996, alpha: 1.0)
+                    case "sunset_amber":
+                        self.view.backgroundColor = UIColor(red: 1.0, green: 0.969, blue: 0.929, alpha: 1.0)
+                    case "lavender_dream":
+                        self.view.backgroundColor = UIColor(red: 0.961, green: 0.953, blue: 1.0, alpha: 1.0)
+                    case "tet_festival":
+                        self.view.backgroundColor = UIColor(red: 0.996, green: 0.949, blue: 0.949, alpha: 1.0)
+                    case "christmas_snow":
+                        self.view.backgroundColor = UIColor(red: 0.941, green: 0.992, blue: 0.957, alpha: 1.0)
+                    case "minimal_mono":
+                        self.view.backgroundColor = UIColor(red: 0.980, green: 0.980, blue: 0.980, alpha: 1.0)
+                    default:
+                        self.view.backgroundColor = UIColor(red: 0.94, green: 0.96, blue: 1.0, alpha: 1.0)
+                    }
+                    self.setNeedsStatusBarAppearanceUpdate()
                 }
-                self.setNeedsStatusBarAppearanceUpdate()
+                let feedback = UIImpactFeedbackGenerator(style: .light)
+                feedback.impactOccurred()
             }
-            let feedback = UIImpactFeedbackGenerator(style: .light)
-            feedback.impactOccurred()
         }
     }
 
@@ -285,6 +390,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         refreshControl.endRefreshing()
         offlineOverlay.isHidden = true
+        if let urlStr = webView.url?.absoluteString, urlStr.contains("login.php") {
+            injectSavedKeychainCredentialsIfAny()
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -312,7 +420,6 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
 
         let scheme = (url.scheme ?? "").lowercased()
-        // Open Telegram, Zalo, Messenger, Bank apps, Phone, Email natively
         if scheme != "http" && scheme != "https" && scheme != "about" {
             if UIApplication.shared.canOpenURL(url) {
                 UIApplication.shared.open(url, options: [:], completionHandler: nil)
@@ -333,7 +440,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         decisionHandler(.allow)
     }
 
-    // MARK: - WKUIDelegate (Support target="_blank", JS alert, confirm, prompt)
+    // MARK: - WKUIDelegate
     func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
