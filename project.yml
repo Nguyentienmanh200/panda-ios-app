@@ -1,0 +1,45 @@
+name: Panda
+options:
+  bundleIdPrefix: site.pandadev
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGN_IDENTITY: ""
+    DEVELOPMENT_TEAM: ""
+    ENABLE_BITCODE: "NO"
+
+targets:
+  Panda:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Panda
+        excludes:
+          - "logo_source.png"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: site.pandadev.panda
+        PRODUCT_NAME: Panda
+        INFOPLIST_FILE: Panda/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: "NO"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+schemes:
+  Panda:
+    build:
+      targets:
+        Panda: all
+    run:
+      config: Release
+    archive:
+      config: Release
