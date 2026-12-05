@@ -1,0 +1,97 @@
+name: Build Panda iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: "Phiên bản App (VD: 1.0.0)"
+        required: false
+        default: "1.0.0"
+      build_number:
+        description: "Số Build (VD: 1)"
+        required: false
+        default: "1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Prepare 1024x1024 AppIcon from Logo
+        run: |
+          mkdir -p Panda/Assets.xcassets/AppIcon.appiconset
+          LOGO_SRC="Panda/logo_source.png"
+          if [ ! -f "$LOGO_SRC" ]; then
+            curl -L -s "https://cdn.upanhlaylink.com/i/v0QWDia2.png" -o "$LOGO_SRC"
+          fi
+          python3 -m pip install --quiet Pillow || true
+          python3 - << 'PY' || true
+          from PIL import Image
+          src = Image.open("Panda/logo_source.png").convert("RGBA")
+          bg = Image.new("RGBA", (1024, 1024), (255, 255, 255, 255))
+          src.thumbnail((920, 920), Image.Resampling.LANCZOS)
+          ox = (1024 - src.width) // 2
+          oy = (1024 - src.height) // 2
+          bg.paste(src, (ox, oy), src)
+          bg.convert("RGB").save("Panda/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png", "PNG")
+          print("Generated crisp 1024x1024 AppIcon-1024.png")
+          PY
+          if [ ! -f "Panda/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png" ]; then
+            sips -s format png -z 1024 1024 "$LOGO_SRC" --out "Panda/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+          fi
+
+      - name: Apply Version & Build Number
+        run: |
+          VER="${{ github.event.inputs.app_version || '1.0.0' }}"
+          BLD="${{ github.event.inputs.build_number || github.run_number }}"
+          sed -i '' "s/MARKETING_VERSION: \".*\"/MARKETING_VERSION: \"${VER}\"/" project.yml
+          sed -i '' "s/CURRENT_PROJECT_VERSION: \".*\"/CURRENT_PROJECT_VERSION: \"${BLD}\"/" project.yml
+
+      - name: Install XcodeGen & Generate Project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build Unsigned Release iOS App (.app)
+        run: |
+          xcodebuild \
+            -project Panda.xcodeproj \
+            -scheme Panda \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            clean build
+
+      - name: Package Payload into Panda.ipa
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/Panda.app dist/Payload/
+          cd dist
+          zip -qry ../Panda.ipa Payload
+          cd ..
+          ls -lh Panda.ipa
+
+      - name: Upload Panda.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Panda-iOS-IPA
+          path: Panda.ipa
+
+      - name: Publish Release with Direct Download URL
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: "Panda iOS v1.0.${{ github.run_number }}"
+          files: Panda.ipa
+        continue-on-error: true
